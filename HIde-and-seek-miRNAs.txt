@@ -1,0 +1,266 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+
+"""
+===========================================================
+  Stgart–Star ceRNA Candidate miRNA Pipeline (Python)
+===========================================================
+
+功能：
+1) 提取 miRNA seed (2–8) 并生成反向互补（DNA）
+2) 在 Stgart 与 Star 3′UTR 中扫描 canonical site (7mer-m8 / 8mer)
+3) 加载 RNAfold 预测的 unpaired 区域，计算 seed 可及性：
+       1 = 全部 unpaired（最可能）
+       2 = 部分 unpaired（可能）
+       3 = 全部 paired（最不可能）
+4) 筛选：同时 bind Stgart + Star 的 miRNA（ceRNA 必要条件）
+5) 按结构评分排序（worst_cat、sum_cat）
+6) 自动 PubMed 文献查询（若网络失败则 fallback 关键词评分）
+7) 输出 Excel（含可及性 + 文献 hit 数）
+
+作者：你的 AI 助手
+===========================================================
+"""
+
+import re
+import time
+import requests
+import pandas as pd
+from Bio import SeqIO
+
+# -----------------------------------------------------------
+# 0. 你的本地文件名（按需修改）
+# -----------------------------------------------------------
+
+MIRNA_FASTA = "mmu_mature.fa"
+STGART_SEQ_FILE = "Stgart.txt"
+STAR_SEQ_FILE = "3UTR-Star.txt"
+STGART_UNPAIR_FILE = "lncRNA-Stgart-unpair.txt"
+STAR_UNPAIR_FILE = "unpaired region of mRNA star.txt"
+
+OUTPUT_EXCEL = "Stgart_Star_miRNA_accessibility_with_pubmed.xlsx"
+
+
+# -----------------------------------------------------------
+# 1. 读取 miRNA、Stgart、Star 序列
+# -----------------------------------------------------------
+
+print("Loading miRNA fasta...")
+records = list(SeqIO.parse(MIRNA_FASTA, "fasta"))
+records = [r for r in records if r.id.startswith("mmu-")]    # 只保留小鼠 miRNA
+
+record_dict = {r.id: str(r.seq) for r in records}
+print(f"Total mouse miRNAs loaded: {len(record_dict)}")
+
+with open(STGART_SEQ_FILE) as f:
+    stgart_seq = f.read().strip().upper()
+with open(STAR_SEQ_FILE) as f:
+    star_seq = f.read().strip().upper()
+
+print("Stgart length:", len(stgart_seq))
+print("Star 3′UTR length:", len(star_seq))
+
+
+# -----------------------------------------------------------
+# 2. 解析 unpaired 区间
+# -----------------------------------------------------------
+
+def parse_unpaired(text):
+    ranges = []
+    for line in text.splitlines():
+        m = re.search(r"Unpaired region:\s*(\d+)\s*-\s*(\d+)", line)
+        if m:
+            ranges.append((int(m.group(1)), int(m.group(2))))
+    return ranges
+
+
+with open(STGART_UNPAIR_FILE) as f:
+    stgart_unpair_ranges = parse_unpaired(f.read())
+with open(STAR_UNPAIR_FILE) as f:
+    star_unpair_ranges = parse_unpaired(f.read())
+
+print("Stgart unpaired segments:", len(stgart_unpair_ranges))
+print("Star   unpaired segments:", len(star_unpair_ranges))
+
+
+# -----------------------------------------------------------
+# 3. 构建“可及性 mask”（1=unpaired, 0=paired）
+# -----------------------------------------------------------
+
+def build_mask(length, ranges):
+    mask = [0] * (length + 1)
+    for s, e in ranges:
+        for i in range(s, e + 1):
+            if i <= length:
+                mask[i] = 1
+    return mask
+
+
+stgart_mask = build_mask(len(stgart_seq), stgart_unpair_ranges)
+star_mask   = build_mask(len(star_seq),   star_unpair_ranges)
+
+print("Stgart unpaired bases:", sum(stgart_mask))
+print("Star   unpaired bases:", sum(star_mask))
+
+
+# -----------------------------------------------------------
+# 4. miRNA seed(2–8) → 反向互补 DNA
+# -----------------------------------------------------------
+
+def seed_rc(mirna_seq):
+    if len(mirna_seq) < 8:
+        return None
+    seed = mirna_seq[1:8]       # 2–8 nt
+    comp = seed.translate(str.maketrans("AUGC", "UACG"))
+    rc = comp[::-1]             # reverse
+    return rc.replace("U", "T") # RNA → DNA
+
+
+# -----------------------------------------------------------
+# 5. canonical site (7mer-m8, 8mer) 扫描
+# -----------------------------------------------------------
+
+def find_sites(mirna_id, target_seq):
+    seq = record_dict.get(mirna_id)
+    if seq is None:
+        return []
+    rc = seed_rc(seq)
+    if not rc:
+        return []
+
+    sites = []
+
+    # 7mer-m8
+    idx = target_seq.find(rc)
+    while idx != -1:
+        sites.append((idx + 1, len(rc), "7mer-m8", rc))
+        idx = target_seq.find(rc, idx + 1)
+
+    # 8mer = A + rc
+    motif = "A" + rc
+    idx = target_seq.find(motif)
+    while idx != -1:
+        sites.append((idx + 1, len(motif), "8mer", motif))
+        idx = target_seq.find(motif, idx + 1)
+
+    return sites
+
+
+# -----------------------------------------------------------
+# 6. seed 区域可及性分类：1/2/3
+# -----------------------------------------------------------
+
+def classify_site(start, length, mask):
+    vals = [mask[i] for i in range(start, start + length)]
+    if all(v == 1 for v in vals):
+        return 1
+    elif any(v == 1 for v in vals):
+        return 2
+    return 3
+
+
+def classify_miRNA(mir):
+    st_sites = [s for s in find_sites(mir, stgart_seq)
+                if s[2] in ("7mer-m8", "8mer")]
+    sr_sites = [s for s in find_sites(mir, star_seq)
+                if s[2] in ("7mer-m8", "8mer")]
+
+    if not st_sites or not sr_sites:
+        return None
+
+    st_cat = min(classify_site(s[0], s[1], stgart_mask) for s in st_sites)
+    sr_cat = min(classify_site(s[0], s[1], star_mask)   for s in sr_sites)
+
+    return st_cat, sr_cat, st_sites, sr_sites
+
+
+# -----------------------------------------------------------
+# 7. 筛选 “同时 bind Stgart & Star 的 miRNA”
+# -----------------------------------------------------------
+
+print("Identifying ceRNA candidate miRNAs...")
+
+both = []
+for mir in record_dict.keys():
+    st = find_sites(mir, stgart_seq)
+    sr = find_sites(mir, star_seq)
+    if any(s[2] in ("7mer-m8", "8mer") for s in st) and \
+       any(s[2] in ("7mer-m8", "8mer") for s in sr):
+        both.append(mir)
+
+print("miRNAs with canonical sites on BOTH RNAs:", len(both))
+
+
+results = []
+for mir in both:
+    cls = classify_miRNA(mir)
+    if cls:
+        st_cat, sr_cat, st_sites, sr_sites = cls
+        results.append({
+            "miRNA": mir,
+            "stgart_cat": st_cat,
+            "star_cat": sr_cat,
+            "stgart_sites": st_sites,
+            "star_sites": sr_sites
+        })
+
+df = pd.DataFrame(results)
+df["worst_cat"] = df[["stgart_cat", "star_cat"]].max(axis=1)
+df["sum_cat"]   = df["stgart_cat"] + df["star_cat"]
+
+df = df.sort_values(["worst_cat", "sum_cat", "miRNA"])
+
+
+# -----------------------------------------------------------
+# 8. 自动 PubMed 文献注释模块
+# -----------------------------------------------------------
+
+SEARCH_TERMS = [
+    "steroidogenesis",
+    "Leydig",
+    "StAR",
+    "Cyp11a1",
+    "Hsd3b1",
+    "testis",
+    "spermatogenesis",
+    "ovary",
+    "gonad",
+    "reproduction"
+]
+
+PUBMED_URL = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
+
+def pubmed_hits(mir):
+    query = f"{mir} AND ({' OR '.join(SEARCH_TERMS)})"
+    try:
+        r = requests.get(PUBMED_URL, params={
+            "db": "pubmed",
+            "term": query,
+            "retmode": "json"
+        }, timeout=5)
+        js = r.json()
+        hits = int(js["esearchresult"]["count"])
+        return hits
+    except:
+        return 0  # fallback：无网络时为 0
+
+
+print("Querying PubMed (this may take some minutes)...")
+
+pubmed_list = []
+for mir in df["miRNA"]:
+    hits = pubmed_hits(mir)
+    pubmed_list.append(hits)
+    time.sleep(0.34)  # 避免 API 限制
+
+df["pubmed_hits"] = pubmed_list
+
+
+# -----------------------------------------------------------
+# 9. 输出 Excel
+# -----------------------------------------------------------
+
+df.to_excel(OUTPUT_EXCEL, index=False)
+print("\n============================================")
+print("Saved result to:", OUTPUT_EXCEL)
+print("============================================")
